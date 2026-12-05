@@ -82,13 +82,17 @@ segments via the `HLS_BLOCK` regex.
 
 ## MPV bridge
 "Открыть в MPV" hands the stream to the desktop bridge
-(`~/.local/bin/mpv-bridge`). The plugin calls the bridge's local endpoint
+(`~/.local/bin/mpv-bridge`). Direct streams bypass the server HLS relay by
+default so MPV is not throttled by a DERP hop; set `fastcdn_mpv_relay = true`
+to force MPV through the relay. The plugin calls the bridge's local endpoint
 `http://127.0.0.1:12777/play` first — Chromium refuses to launch the `mpv://`
 scheme without user activation (and rewrites it into `http://mpv//…`) — and
-falls back to the `mpv://` scheme for machines without the endpoint.
+falls back to the `mpv://` scheme only on network errors (non-HTTP).
 
 Settings:
 - `fastcdn_mpv = false` — hide the MPV option (browser only).
+- `fastcdn_mpv_relay = true` — route direct MPV `.m3u8` plays through the HLS
+  relay (off by default).
 - `fastcdn_mpv_auto = true` — after prepare, auto-hand to MPV instead of asking
   (off by default; the programmatic launch is often blocked by the browser).
 
@@ -96,13 +100,13 @@ Settings:
 Lampa.Storage.set('fastcdn_mpv_auto', true);
 ```
 
-After playback the bridge deletes the prepared file (`DELETE /hls/media/<file>`,
-only on a full watch); the relay GCs by TTL/size as a safety net.
+Prepared files are cleaned up automatically by the relay's TTL/size GC (nginx
+blocks `DELETE /hls/media/*` with 405).
 
 ## Server storage
-Prepared files live under `/hls/media/` on the relay and are removed when fully
-watched or by the relay's GC — TTL and total-size caps via `HLS_MEDIA_TTL_HOURS`
-and `HLS_MEDIA_MAX_MB` (this deployment: 30 min / 20 GB).
+Prepared files live under `/hls/media/` on the relay and are removed by the
+relay's GC — TTL and total-size caps via `HLS_MEDIA_TTL_HOURS` and
+`HLS_MEDIA_MAX_MB` (this deployment: 30 min / 20 GB).
 
 Playerjs-style Filmix links carry a quality template (`.../1080p_[,,1080,720,480,].mp4`);
 the plugin expands it to a concrete quality for both playback and prepare (the raw

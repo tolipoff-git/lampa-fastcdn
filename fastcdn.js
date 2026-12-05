@@ -23,6 +23,22 @@
  * (profile=copy -> .mkv, quality untouched) or transcoded (profile=h264 -> .mp4)
  * by the server, then played from /hls/media/… (Lampa.Storage 'fastcdn_prepare_profile').
  *
+ * 0.8.22 fixes:
+ *   - idsOf(): stop treating Lampa's 'cub' source as Kinopoisk (cub uses TMDB
+ *     IDs, which broke CDNVideoHub IMDb fallback or returned wrong titles).
+ *   - MPV direct playback bypasses the server HLS relay by default (avoids the
+ *     DERP bottleneck); opt back in with fastcdn_mpv_relay=true.
+ *   - FastCDN -> MPV handoff now records Lampa watch history and surfaces
+ *     mpv-bridge errors (e.g. HTTP 403 origin rejection) instead of failing silently.
+ *   - Prepare status polling (GET /dl/<id>) now carries fastcdn_relay_token.
+ *   - UI polish: per-track quality label, honest CDNVideoHub 'Auto' label,
+ *     highest-quality Filmix voice deduplication, progressDone race guard,
+ *     XSS-safe empty() text, duplicate card-button guard.
+ *
+ * 0.8.19–0.8.21 changes:
+ *   - Progressive source rendering, bounded source lookup cache, prepared media
+ *     origin guard, redacted stream URL logs, regression test suite.
+ *
  * 0.8.18 changes:
  *   - The track menu now offers all three actions itself: "Смотреть в браузере",
  *     "Открыть в MPV (bridge)" and (for downloadable sources) "Подготовить на
@@ -129,12 +145,12 @@
  *     already has a query string.
  *   - Movie-card button now carries the FastCDN logo (circled play mark).
  *
- * @version 0.8.21
+ * @version 0.8.22
  */
 (function () {
     'use strict';
 
-    var VERSION = '0.8.21';
+    var VERSION = '0.8.22';
     var LOG = '[FastCDN] ';
 
     function log() {
@@ -255,6 +271,7 @@
     }
 
     /* ---- progress bar for server-side prepare ---- */
+    var progressGen = 0;
     function progressEl() {
         var el = $('#fastcdn-progress');
         if (!el.length) {
@@ -277,6 +294,7 @@
     }
 
     function progressShow(phase, done, total) {
+        progressGen++;
         var el = progressEl();
         var label = 'FastCDN: ' + (phase || 'подготовка на сервере');
         var known = total > 0;
@@ -287,20 +305,36 @@
     }
 
     function progressDone() {
+        var gen = ++progressGen;
         var el = progressEl();
         el.removeClass('indet');
         el.find('.fp-label').text('FastCDN: готово');
         el.find('.fp-fill').css('width', '100%');
-        setTimeout(function () { el.remove(); }, 1200);
+        setTimeout(function () { if (progressGen === gen) el.remove(); }, 1200);
     }
 
-    function progressHide() { $('#fastcdn-progress').remove(); }
+    function progressHide() { progressGen++; $('#fastcdn-progress').remove(); }
+
+    function recordHistory(card) {
+        try {
+            if (card && card.id && window.Lampa && Lampa.Favorite && Lampa.Favorite.add) {
+                Lampa.Favorite.add('history', card, 100);
+            }
+            if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+                window.dispatchEvent(new CustomEvent('fastcdn:mpv', { detail: { card: card || null } }));
+            }
+        } catch (e) {}
+    }
 
     // Hand a stream URL to the desktop bridge. Prefer the local endpoint:
     // Chromium will not launch the mpv:// scheme without user activation and
     // rewrites it into http://mpv//… (ERR_NAME_NOT_RESOLVED); http://127.0.0.1 is
-    // exempt from mixed-content. The scheme stays as the fallback.
-    function toMpvUrl(abs, title) {
+    // exempt from mixed-content. The scheme stays as the fallback for non-HTTP errors.
+    function toMpvUrl(abs, title, card) {
+        recordHistory(card);
+        var tell = function (why) {
+            if (window.Lampa && Lampa.Noty) Lampa.Noty.show('FastCDN (MPV): ' + why);
+        };
         var scheme = function () {
             var sep = abs.indexOf('?') === -1 ? '?' : '&';
             var payload = abs + sep + 'title=' + (title || '');
@@ -314,8 +348,24 @@
         var bridge = 'http://127.0.0.1:' + (window.FASTCDN_BRIDGE_PORT || 12777) +
             '/play?url=' + encodeURIComponent(abs) + '&title=' + encodeURIComponent(title || '');
         fetch(bridge, { cache: 'no-store' })
-            .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); })
-            .catch(scheme);
+            .then(function (r) {
+                if (r.ok) return;
+                var err = new Error('HTTP ' + r.status);
+                err.httpStatus = r.status;
+                throw err;
+            })
+            .catch(function (err) {
+                if (err && err.httpStatus === 403) {
+                    tell('бридж отклонил Origin (обновите mpv-bridge)');
+                    return;
+                }
+                if (err && err.httpStatus) {
+                    tell('ошибка локального бриджа (' + err.httpStatus + ')');
+                    return;
+                }
+                tell('локальный бридж недоступен — пробую mpv://');
+                scheme();
+            });
     }
 
     function isVkUrl(url) {
@@ -351,7 +401,7 @@
                         season: d.season != null ? d.season : null,
                         episode: d.episode != null ? d.episode : null,
                         title: d.season != null ? 'S' + d.season + 'E' + d.episode + (voice ? ' · ' + voice : '') : voice,
-                        qualities: ['1080p', '720p', '480p', 'Auto'],
+                        qualities: ['Auto'],
                         noPrepare: true, // VK CDN rejects server-side downloads
                         resolve: function (q, cb, e2) {
                             getJSON(self.base + 'video/' + d.vkId, function (r) {
@@ -417,6 +467,7 @@
                     season: null, episode: null,
                     title: file.translation || 'Озвучка',
                     qualities: qs.length ? qs.map(function (x) { return x + 'p'; }) : [best ? best + 'p' : 'auto'],
+                    _bestQ: best,
                     url: expandLink(file.link, best),
                     resolve: function (q, cb) { cb(expandLink(file.link, q)); }
                 });
@@ -424,7 +475,9 @@
             if (Array.isArray(pl)) pl.forEach(function (f) { push(f, null); });
             else if (pl && typeof pl === 'object') Object.keys(pl).forEach(function (k) { push(pl[k], k); });
             var best = {};
-            out.forEach(function (e) { if (!best[e.voice]) best[e.voice] = e; });
+            out.forEach(function (e) {
+                if (!best[e.voice] || (e._bestQ || 0) > (best[e.voice]._bestQ || 0)) best[e.voice] = e;
+            });
             return Object.keys(best).map(function (k) { return best[k]; });
         },
 
@@ -547,7 +600,6 @@
         var order = [];      // available sourceIds, fastest first
         var balanser = Lampa.Storage.get('fastcdn_balanser', '') + ''; // restore last choice; falls back to fastest if unavailable
         var choice = { voice: 0, season: 0, quality: 0 };
-        var filter_state = {};
         var destroyed = false, timers = [], searchEpoch = 0;
         function schedule(fn, delay) {
             if (destroyed) return;
@@ -708,7 +760,7 @@
             list.forEach(function (t) {
                 var item = Lampa.Template.get('fastcdn_item', {
                     title: t.title,
-                    quality: (qualities[choice.quality] || (t.qualities[0] || 'auto')),
+                    quality: selectTrackQuality(t, qualities, choice.quality),
                     info: ' / ' + byId[balanser].title
                 });
                 item.on('hover:enter', function () {
@@ -747,8 +799,17 @@
                     if (!destroyed) Lampa.Noty.show('FastCDN: некорректная ссылка потока');
                     return;
                 }
+                if (mode === 'mpv') {
+                    // MPV does not need browser CORS; bypass the server HLS relay by default
+                    // so desktop clients are not throttled by a DERP hop. Opt in via
+                    // Lampa.Storage.set('fastcdn_mpv_relay', true).
+                    var mpvUrl = Lampa.Storage.get('fastcdn_mpv_relay', false) === true
+                        ? relayUrl(url, t.headers)
+                        : url;
+                    toMpvUrl(mpvUrl, t.title, object.movie);
+                    return;
+                }
                 url = relayUrl(url, t.headers);
-                if (mode === 'mpv') { toMpvUrl(url, t.title); return; }
                 Lampa.Player.play({ title: t.title, url: url, fastcdn: true });
                 Lampa.Player.playlist([{ title: t.title, url: url }]);
             };
@@ -791,7 +852,9 @@
                             return;
                         }
                         tries++;
-                        relayFetch(base + '/dl/' + encodeURIComponent(job.id)).then(function (s) {
+                        var pollUrl = base + '/dl/' + encodeURIComponent(job.id);
+                        if (relayToken()) pollUrl += '?token=' + encodeURIComponent(relayToken());
+                        relayFetch(pollUrl).then(function (s) {
                             if (destroyed) return;
                             if (s && s.status === 'done' && s.file) {
                                 // Percent-encode the file name: the MPV bridge's curl rejects
@@ -805,7 +868,7 @@
                                 }
                                 progressDone();
                                 Lampa.Noty.show('FastCDN: готово');
-                                var toMpv = function () { toMpvUrl(abs, t.title); };
+                                var toMpv = function () { toMpvUrl(abs, t.title, object.movie); };
                                 var playHere = function () {
                                     Lampa.Player.play({ title: t.title, url: abs, fastcdn: true });
                                     Lampa.Player.playlist([{ title: t.title, url: abs }]);
@@ -856,9 +919,9 @@
         this.empty = function (text) {
             this.activity.loader(false);
             scroll.body().find('.online').remove();
-            var box = $('<div class="online selector"><div class="online__body"><div class="online__title">' + text + '</div></div></div>');
+            var box = $('<div class="online selector"><div class="online__body"><div class="online__title"></div></div></div>');
+            box.find('.online__title').text(text);
             scroll.append(box);
-
         };
         this.reset = function () {};
         this.saveChoice = function () {};
@@ -924,10 +987,10 @@
         var src = (Lampa.Storage.get('source') || '') + '';
         var kp = movie.kinopoisk_id || movie.kp_id || movie.kinopoiskId || null;
         // Only trust movie.id as a Kinopoisk id on sources that are actually
-        // Kinopoisk-based. The old "5+ digits" guess was unsafe: TMDB ids are
-        // just as often 5 digits (e.g. "Inception" = tmdb id 27205) and would
-        // silently query CDNVideoHub for a completely different title.
-        if (!kp && /^(cub|kp|kinopoisk)$/i.test(src)) kp = movie.id;
+        // Kinopoisk-based. Both 'tmdb' and 'cub' (TMDB proxied via CUB) carry
+        // TMDB IDs in movie.id — querying CDNVideoHub with aggr=kp on a TMDB ID
+        // returns either nothing (blocking IMDb fallback) or an unrelated title.
+        if (!kp && /^(kp|kinopoisk)$/i.test(src)) kp = movie.id;
         var date = movie.release_date || movie.first_air_date || movie.last_air_date || '';
         return {
             kp: kp,
@@ -959,12 +1022,14 @@
     function addButton() {
         Lampa.Listener.follow('full', function (e) {
             if (e.type !== 'complite') return;
+            var render = e.object.activity.render();
+            if (render.find('.view--fastcdn').length) return;
             var btn = $('<div class="full-start__button selector view--fastcdn">' + logoSvg('1.7em') + '<span>Fast CDN</span></div>');
             btn.on('hover:enter', function () { loadOnline(e.data.movie); });
-            var host = e.object.activity.render().find('.view--online_mod');
-            if (!host.length) host = e.object.activity.render().find('.view--torrent');
+            var host = render.find('.view--online_mod');
+            if (!host.length) host = render.find('.view--torrent');
             if (host.length) host.after(btn);
-            else e.object.activity.render().find('.full-start__buttons').append(btn);
+            else render.find('.full-start__buttons').append(btn);
         });
     }
 
@@ -977,9 +1042,9 @@
 
     // Lampa re-fetches every plugin on each app start, so a released version is
     // picked up on the next launch. This additionally updates a *running*
-    // session: we read the canonical @master URL back (cache-busted) and reload
-    // once when it is newer. The release flow purges jsDelivr's @master cache,
-    // so the reload really gets the new file. The install URL stays @master
+    // session: we read the canonical @latest URL back (cache-busted) and reload
+    // once when it is newer. The release flow purges jsDelivr's @latest cache,
+    // so the reload really gets the new file. The install URL stays @latest
     // forever — no reinstall and no per-version URL changes for the user.
     var UPDATE_URL = 'https://cdn.jsdelivr.net/gh/tolipoff-git/lampa-fastcdn@latest/fastcdn.js';
 
