@@ -6,8 +6,8 @@ const path = require('node:path');
 
 const code = fs.readFileSync(path.join(__dirname, '..', 'fastcdn.js'), 'utf8');
 assert.ok(code.endsWith('})();\n'), 'unexpected plugin wrapper');
-const exposed = code.replace(/\}\)\(\);\s*$/, 'globalThis.__fastcdnTest = { selectTrackQuality, expandLink, hasQualityPlaceholder, preparedFileUrl, compareVersion, fetchSource, idsOf, toMpvUrl, Filmix, Component, SOURCES };})();');
-const storage = { fastcdn_relay: 'http://relay.example:8080/hls' };
+const exposed = code.replace(/\}\)\(\);\s*$/, 'globalThis.__fastcdnTest = { selectTrackQuality, expandLink, hasQualityPlaceholder, compareVersion, fetchSource, idsOf, toMpvUrl, Filmix, Component, SOURCES };})();');
+const storage = {};
 let response = [];
 const historyAdds = [];
 const notifications = [];
@@ -52,14 +52,8 @@ assert.equal(h.hasQualityPlaceholder('https://cdn.example/episode_%s.mp4'), true
 assert.equal(h.hasQualityPlaceholder('https://cdn.example/episode_%d.mp4'), true);
 assert.equal(h.expandLink('https://cdn.example/%D0%B2%D0%B8%D0%B4%D0%B5%D0%BE_720.mp4', '720p'), 'https://cdn.example/%D0%B2%D0%B8%D0%B4%D0%B5%D0%BE_720.mp4');
 assert.equal(h.expandLink('https://cdn.example/episode_%d.mp4', '480p'), 'https://cdn.example/episode_480.mp4');
-assert.equal(h.preparedFileUrl('/hls/media/test.mkv'), 'http://relay.example:8080/hls/media/test.mkv');
-assert.equal(h.preparedFileUrl('media/test.mkv'), 'http://relay.example:8080/hls/media/test.mkv');
-assert.equal(h.preparedFileUrl('/hls/media/тест видео.mkv'), 'http://relay.example:8080/hls/media/%D1%82%D0%B5%D1%81%D1%82%20%D0%B2%D0%B8%D0%B4%D0%B5%D0%BE.mkv');
-assert.throws(() => h.preparedFileUrl('javascript:alert(1)'));
-assert.throws(() => h.preparedFileUrl('https://evil.example/hls/media/movie.mkv'), /relay origin/);
-assert.throws(() => h.preparedFileUrl('//evil.example/hls/media/movie.mkv'), /relay origin/);
-assert.equal(h.preparedFileUrl('http://relay.example:8080/hls/media/movie.mkv'), 'http://relay.example:8080/hls/media/movie.mkv');
-assert.ok(!code.includes("log('play url', url)"), 'do not log signed stream URLs or relay tokens');
+assert.ok(!/fastcdn_relay|FASTCDN_RELAY|fastcdn_prepare|fastcdn_mpv_relay|playlist\.m3u8\?u=/.test(code), 'server-side HLS relay hooks must stay removed');
+assert.ok(!code.includes("log('play url', url)"), 'do not log signed stream URLs');
 assert.equal(h.compareVersion('0.8.18', '0.8.17'), 1);
 assert.equal(h.compareVersion('0.8.17', '0.8.18'), -1);
 assert.equal(h.compareVersion('0.8.18', '0.8.18'), 0);
@@ -135,8 +129,7 @@ const deduped = h.Filmix.movieTracks([
 assert.equal(deduped.length, 1);
 assert.equal(deduped[0].qualities[0], '1080p');
 
-// MPV direct playback skips the HLS relay by default, records History, and
-// opts into the relay only when fastcdn_mpv_relay=true.
+// MPV direct playback hands the direct stream URL to the local bridge and records History.
 fetchCalls.length = 0;
 historyAdds.length = 0;
 const mpvComp = new h.Component({ movie: { id: 999, title: 'Test' } });
@@ -144,52 +137,17 @@ mpvComp.play({ title: 'Test', qualities: ['Auto'], url: 'https://cdn.example/str
 assert.equal(historyAdds.length, 1);
 assert.equal(historyAdds[0].card.id, 999);
 assert.equal(fetchCalls.length, 1);
-assert.ok(fetchCalls[0].url.includes(encodeURIComponent('https://cdn.example/stream.m3u8')), 'MPV should bypass relay by default');
-assert.ok(!fetchCalls[0].url.includes('playlist.m3u8'), 'MPV URL must not be wrapped in relay by default');
-storage.fastcdn_mpv_relay = true;
-mpvComp.play({ title: 'Test', qualities: ['Auto'], url: 'https://cdn.example/stream.m3u8' }, ['Auto'], 'mpv');
-assert.ok(fetchCalls[1].url.includes('playlist.m3u8'), 'fastcdn_mpv_relay=true must route MPV through relay');
-delete storage.fastcdn_mpv_relay;
-
-// prepare() polling carries fastcdn_relay_token when configured.
-storage.fastcdn_relay_token = 'tok_secret';
-fetchCalls.length = 0;
-let pollResolved = false;
-fetchResponder = (url) => {
-  if (url.includes('/dl?')) return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ id: 'job123' }) });
-  pollResolved = true;
-  return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ status: 'error', error: 'stop' }) });
-};
-const prepComp = new h.Component({ movie: { id: 10, title: 'Test' } });
-sandbox.$ = () => {
-  const el = {
-    length: 1,
-    toggleClass() { return el; },
-    removeClass() { return el; },
-    find() { return el; },
-    text() { return el; },
-    css() { return el; },
-    appendTo() { return el; },
-    remove() { return el; }
-  };
-  return el;
-};
-prepComp.prepare({ title: 'Test', qualities: ['1080p'], url: 'https://cdn.example/video.mp4' }, ['1080p']);
+assert.ok(fetchCalls[0].url.includes(encodeURIComponent('https://cdn.example/stream.m3u8')));
+assert.ok(!fetchCalls[0].url.includes('playlist.m3u8'));
 
 // toMpvUrl notifies on bridge 403 without falling back to mpv://.
-setTimeout(() => {
-  assert.equal(pollResolved, true, 'prepare poll must execute');
-  assert.ok(fetchCalls.some(c => c.url.includes('/dl/job123?token=tok_secret')), 'poll URL must include relay token');
-  delete storage.fastcdn_relay_token;
-
-  notifications.length = 0;
-  let clickedScheme = false;
-  sandbox.document.createElement = () => ({ click() { clickedScheme = true; }, remove() {} });
-  fetchResponder = () => Promise.resolve({ ok: false, status: 403 });
-  h.toMpvUrl('https://cdn.example/v.mp4', 'Title', { id: 1 });
-  setImmediate(() => {
-    assert.equal(clickedScheme, false, '403 from bridge must not fall back to mpv://');
-    assert.ok(notifications.some(n => n.includes('Origin')), '403 must surface origin error');
-    console.log('FastCDN regression checks passed');
-  });
-}, 10);
+notifications.length = 0;
+let clickedScheme = false;
+sandbox.document.createElement = () => ({ click() { clickedScheme = true; }, remove() {} });
+fetchResponder = () => Promise.resolve({ ok: false, status: 403 });
+h.toMpvUrl('https://cdn.example/v.mp4', 'Title', { id: 1 });
+setImmediate(() => {
+  assert.equal(clickedScheme, false, '403 from bridge must not fall back to mpv://');
+  assert.ok(notifications.some(n => n.includes('Origin')), '403 must surface origin error');
+  console.log('FastCDN regression checks passed');
+});
