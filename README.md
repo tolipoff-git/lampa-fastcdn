@@ -35,7 +35,11 @@ Lampa.Storage.set('fastcdn_cache_seconds', 0); // disabled; default 45, max 120
 
 ## Sources
 - CDNVideoHub (VK CDN backend) — resolves HLS/MP4 streams directly from the CDN.
-- Filmix (PRO+ supported)
+- Filmix (PRO+ supported) — matches search results by both localized title and
+  `original_title` (falling back to searching by `original_title` when needed) to
+  disambiguate homonyms; if CDNVideoHub is empty and all Filmix links are
+  rightsholder-blocked (`abuse_`), displays an explicit diagnostic message
+  noting whether PRO+ is active or missing/expired.
 
 Sources that return no video are hidden; the CDN picker lists only sources that
 actually have streams, ranked by response speed (fastest first).

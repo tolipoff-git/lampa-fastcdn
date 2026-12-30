@@ -13,6 +13,16 @@
  * Sources that return nothing are hidden; the CDN picker lists only sources
  * that actually have video, ranked by response speed (fastest first).
  *
+ * 0.8.24 changes:
+ *   - Filmix: decode HTML entities in norm(), score search candidates by both
+ *     localized title and original_title (with a fallback search by
+ *     original_title when the localized query yields no match) to disambiguate
+ *     homonyms such as "Под прикрытием".
+ *   - Surface an explicit diagnostic message when CDNVideoHub is empty and
+ *     Filmix found the post but every link is rightsholder-blocked (abuse_),
+ *     distinguishing missing/expired PRO+ from active PRO+.
+ *   - Include ids.original in source cache keys to prevent homonym collisions.
+ *
  * 0.8.23 changes:
  *   - Removed the server-side HLS relay integration; streams play directly
  *     in the browser or via the MPV bridge.
@@ -32,12 +42,12 @@
  * redacted stream URL logs, regression test suite, Filmix device id caching,
  * quality template expansion, self-update, IMDb fallback.
  *
- * @version 0.8.23
+ * @version 0.8.24
  */
 (function () {
     'use strict';
 
-    var VERSION = '0.8.23';
+    var VERSION = '0.8.24';
     var LOG = '[FastCDN] ';
 
     function log() {
@@ -46,8 +56,15 @@
         console.log.apply(console, a);
     }
 
+    function decodeEntities(s) {
+        return (s || '').toString()
+            .replace(/&#(\d+);/g, function (_, d) { return String.fromCharCode(parseInt(d, 10)); })
+            .replace(/&#x([0-9a-f]+);/gi, function (_, h) { return String.fromCharCode(parseInt(h, 16)); })
+            .replace(/&(amp|quot|apos|lt|gt);/gi, ' ');
+    }
+
     function norm(s) {
-        return (s || '').toString().toLowerCase().replace(/ё/g, 'е').replace(/[^a-zа-я0-9]+/gi, ' ').trim();
+        return decodeEntities(s).toLowerCase().replace(/ё/g, 'е').replace(/[^a-zа-я0-9]+/gi, ' ').trim();
     }
 
     function randomHex(n) {
@@ -242,6 +259,50 @@
             return /abuse_/i.test(link) || /заблокирован/i.test(tr) || /заблокирован/i.test(link);
         },
 
+        hasBlocked: function (pl, isSerial) {
+            var self = this;
+            if (!pl) return false;
+            if (!isSerial) {
+                var list = Array.isArray(pl) ? pl : Object.keys(pl).map(function (k) { return pl[k]; });
+                return list.some(function (f) { return f && f.link && self.isBlocked(f); });
+            }
+            var sids = Object.keys(pl);
+            for (var i = 0; i < sids.length; i++) {
+                var season = pl[sids[i]] || {};
+                var vids = Object.keys(season);
+                for (var j = 0; j < vids.length; j++) {
+                    var eps = season[vids[j]] || {};
+                    var eids = Object.keys(eps);
+                    for (var k = 0; k < eids.length; k++) {
+                        var file = eps[eids[k]];
+                        if (file && file.link && self.isBlocked(file)) return true;
+                    }
+                }
+            }
+            return false;
+        },
+
+        scoreCard: function (c, ids) {
+            var n = norm(ids.title), no = norm(ids.original), year = ids.year;
+            var ct = norm(c.title), co = norm(c.original_title);
+            var s = 0;
+            if (n) {
+                if (ct === n || co === n) s += 5;
+                else if (n.length >= 3 && (ct.indexOf(n) !== -1 || (co && co.indexOf(n) !== -1))) s += 2;
+            }
+            if (no && no !== n) {
+                if (co === no || ct === no) s += 6;
+                else if (no.length >= 3 && ((co && co.indexOf(no) !== -1) || ct.indexOf(no) !== -1)) s += 2;
+                else if (s > 0 && co && co !== ct) s -= 2;
+            }
+            if (s > 0 && year && c.year) {
+                var dy = Math.abs(parseInt(c.year, 10) - parseInt(year, 10));
+                if (dy === 0) s += 3;
+                else if (dy === 1) s += 1;
+            }
+            return s;
+        },
+
         movieTracks: function (pl) {
             var out = [], self = this;
             var push = function (file, key) {
@@ -298,32 +359,54 @@
 
         fetch: function (ids, ok, err) {
             var self = this;
-            if (!ids.title) { err('no title'); return; }
-            getJSON(self.app + 'search' + self.dev() + '&story=' + encodeURIComponent(ids.title), function (cards) {
-                if (!cards || !cards.length) { err('no cards'); return; }
-                var n = norm(ids.title), year = ids.year;
+            var primary = ids.title || ids.original;
+            if (!primary) { err('no title'); return; }
+            var fallback = (ids.title && ids.original && norm(ids.original) && norm(ids.original) !== norm(ids.title))
+                ? ids.original : '';
+
+            function pickBest(cards) {
+                if (!cards || !cards.length) return null;
                 var scored = cards.map(function (c) {
-                    var s = 0;
-                    var ct = norm(c.title), co = norm(c.original_title);
-                    if (ct === n || co === n) s = 5;
-                    else if (n.length >= 3 && (ct.indexOf(n) !== -1 || co.indexOf(n) !== -1)) s = 2;
-                    if (s > 0 && year && c.year == year) s += 3;
-                    return { c: c, s: s };
+                    return { c: c, s: self.scoreCard(c, ids) };
                 }).sort(function (a, b) { return b.s - a.s; })[0];
                 // A score of 0 means nothing actually matched title or year —
                 // taking cards[0] anyway used to silently serve an unrelated
                 // title instead of reporting "not found".
-                if (!scored || scored.s <= 0) { err('no match'); return; }
-                var pick = scored.c;
+                return (scored && scored.s > 0) ? scored.c : null;
+            }
+
+            function loadPost(pick) {
                 getJSON(self.app + 'post/' + pick.id + self.dev(), function (data) {
                     var pl = (data && data.player_links) || {};
-                    var tracks = (pl.playlist && Object.keys(pl.playlist).length)
+                    var isSerial = !!(pl.playlist && Object.keys(pl.playlist).length);
+                    var tracks = isSerial
                         ? self.serialTracks(pl.playlist)
                         : self.movieTracks(pl.movie);
-                    if (!tracks.length) { err('empty'); return; }
-                    ok({ isSerial: !!(pl.playlist && Object.keys(pl.playlist).length), tracks: tracks });
+                    if (!tracks.length) {
+                        if (self.hasBlocked(isSerial ? pl.playlist : pl.movie, isSerial)) {
+                            err({ reason: 'filmix_blocked' });
+                        } else {
+                            err('empty');
+                        }
+                        return;
+                    }
+                    ok({ isSerial: isSerial, tracks: tracks });
                 }, err);
-            }, err);
+            }
+
+            function trySearch(query, allowFallback) {
+                getJSON(self.app + 'search' + self.dev() + '&story=' + encodeURIComponent(query), function (cards) {
+                    var pick = pickBest(cards);
+                    if (pick) { loadPost(pick); return; }
+                    if (allowFallback && fallback) {
+                        trySearch(fallback, false);
+                        return;
+                    }
+                    err((!cards || !cards.length) ? 'no cards' : 'no match');
+                }, err);
+            }
+
+            trySearch(primary, true);
         }
     };
 
@@ -338,7 +421,7 @@
         var ttl = Number(Lampa.Storage.get('fastcdn_cache_seconds', 45));
         if (!(ttl > 0)) { src.fetch(ids, ok, err); return; }
         ttl = Math.min(120, ttl) * 1000;
-        var key = src.id + ':' + JSON.stringify([ids.kp, ids.imdb, ids.title, ids.year]);
+        var key = src.id + ':' + JSON.stringify([ids.kp, ids.imdb, ids.title, ids.original, ids.year]);
         var cached = sourceCache[key];
         if (cached && Date.now() - cached.at < ttl) { ok(cached.data); return; }
         src.fetch(ids, function (res) {
@@ -373,6 +456,33 @@
         '<div class="online__title" style="padding-left:2.1em">{title}</div>' +
         '<div class="online__quality" style="padding-left:3.4em">{quality}{info}</div>' +
         '</div></div>');
+
+    function hasActiveFilmixPro() {
+        if (!(Lampa.Storage.get('filmix_token', '') + '')) return false;
+        var raw = Lampa.Storage.get('filmix_status', '');
+        if (!raw) return false;
+        try {
+            var st = typeof raw === 'string' ? JSON.parse(raw) : raw;
+            if (!st || (!st.is_pro && !st.is_pro_plus)) return false;
+            if (st.pro_date && /^\d{4}-\d{2}-\d{2}/.test(st.pro_date)) {
+                var today = new Date().toISOString().slice(0, 10);
+                if (st.pro_date.slice(0, 10) < today) return false;
+            }
+            return true;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function emptyReason(errors) {
+        var fx = errors && errors.filmix;
+        if (fx && fx.reason === 'filmix_blocked') {
+            return hasActiveFilmixPro()
+                ? 'FastCDN: заблокировано правообладателем на Filmix, в CDNVideoHub отсутствует'
+                : 'FastCDN: заблокировано на Filmix (нет PRO+), в CDNVideoHub отсутствует';
+        }
+        return 'FastCDN: ничего не найдено';
+    }
 
     /* ================================================================== *
      * Component
@@ -450,11 +560,11 @@
             var _this = this;
             var epoch = ++searchEpoch;
             this.activity.loader(true);
-            var pending = SOURCES.length, results = {}, shown = false;
+            var pending = SOURCES.length, results = {}, errors = {}, shown = false;
             var ids = idsOf(object.movie);
             SOURCES.forEach(function (src) {
                 var started = Date.now(), settled = false;
-                function finish(res) {
+                function finish(res, errInfo) {
                     if (settled || destroyed || epoch !== searchEpoch) return;
                     settled = true;
                     var available = !!(res && res.tracks && res.tracks.length);
@@ -466,6 +576,8 @@
                         }
                         entry.speed = typeof entry.speed === 'number' ? entry.speed : Date.now() - started;
                         results[src.id] = entry;
+                    } else if (errInfo) {
+                        errors[src.id] = errInfo;
                     }
                     --pending;
                     // Render the first working source immediately; refresh the
@@ -474,14 +586,14 @@
                         _this.ready(results, shown);
                         shown = true;
                     } else if (!pending && !shown) {
-                        _this.empty('FastCDN: ничего не найдено');
+                        _this.empty(emptyReason(errors));
                     }
                 }
                 try {
-                    fetchSource(src, ids, function (res) { finish(res); }, function () { finish(null); });
+                    fetchSource(src, ids, function (res) { finish(res, null); }, function (e) { finish(null, e); });
                 } catch (e) {
                     log('source failed', src.id, e);
-                    finish(null);
+                    finish(null, e);
                 }
             });
         };

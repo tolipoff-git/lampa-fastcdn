@@ -6,9 +6,12 @@ const path = require('node:path');
 
 const code = fs.readFileSync(path.join(__dirname, '..', 'fastcdn.js'), 'utf8');
 assert.ok(code.endsWith('})();\n'), 'unexpected plugin wrapper');
-const exposed = code.replace(/\}\)\(\);\s*$/, 'globalThis.__fastcdnTest = { selectTrackQuality, expandLink, hasQualityPlaceholder, compareVersion, fetchSource, idsOf, toMpvUrl, Filmix, Component, SOURCES };})();');
+const exposed = code.replace(/\}\)\(\);\s*$/, 'globalThis.__fastcdnTest = { selectTrackQuality, expandLink, hasQualityPlaceholder, compareVersion, fetchSource, idsOf, toMpvUrl, hasActiveFilmixPro, emptyReason, Filmix, Component, SOURCES };})();');
 const storage = {};
 let response = [];
+let postResponse = { player_links: { movie: [] } };
+let searchResponder = null;
+const requestedUrls = [];
 const historyAdds = [];
 const notifications = [];
 const fetchCalls = [];
@@ -26,7 +29,14 @@ const Lampa = {
   Listener: { follow() {} },
   Reguest: function () {
     this.timeout = () => {};
-    this.native = (url, ok) => ok(url.includes('/search?') ? response : { player_links: { movie: [] } });
+    this.native = (url, ok) => {
+      requestedUrls.push(url);
+      if (url.includes('/search?')) {
+        ok(searchResponder ? searchResponder(url) : response);
+      } else {
+        ok(postResponse);
+      }
+    };
   }
 };
 const sandbox = {
@@ -139,6 +149,63 @@ assert.equal(historyAdds[0].card.id, 999);
 assert.equal(fetchCalls.length, 1);
 assert.ok(fetchCalls[0].url.includes(encodeURIComponent('https://cdn.example/stream.m3u8')));
 assert.ok(!fetchCalls[0].url.includes('playlist.m3u8'));
+
+// Homonym disambiguation by original_title (same localized title and year).
+requestedUrls.length = 0;
+response = [
+  { id: 101, title: 'Под прикрытием', original_title: 'Wrong Film', year: 2023 },
+  { id: 202, title: 'Под прикрытием', original_title: 'Inside Man', year: 2023 }
+];
+postResponse = {
+  player_links: {
+    movie: [{ translation: 'Дубляж', link: 'https://cdn.example/inside_[,,1080,720,].mp4' }]
+  }
+};
+let pickedOk = false;
+h.Filmix.fetch({ title: 'Под прикрытием', original: 'Inside Man', year: 2023 }, () => { pickedOk = true; }, assert.fail);
+assert.equal(pickedOk, true);
+assert.ok(requestedUrls.some(u => u.includes('/post/202?')), 'must pick matching original_title card');
+
+// Fallback search by original_title + HTML entity decoding.
+requestedUrls.length = 0;
+searchResponder = (url) => {
+  if (url.includes(encodeURIComponent('Локализованное название'))) return [{ id: 1, title: 'Unrelated', year: 2021 }];
+  return [{ id: 303, title: 'Other', original_title: 'Enqu&#234;te', year: 2021 }];
+};
+postResponse = {
+  player_links: {
+    movie: [{ translation: 'Дубляж', link: 'https://cdn.example/enquete_[,,1080,720,].mp4' }]
+  }
+};
+let fallbackOk = false;
+h.Filmix.fetch({ title: 'Локализованное название', original: 'Enquête', year: 2021 }, () => { fallbackOk = true; }, assert.fail);
+assert.equal(fallbackOk, true);
+assert.ok(requestedUrls.some(u => u.includes('/post/303?')), 'must fall back to original_title search and decode HTML entities');
+searchResponder = null;
+
+// Blocked Filmix diagnostic (expired or missing PRO+) vs active PRO+ vs normal not-found.
+const diagOrigFetches = h.SOURCES.map(src => src.fetch);
+storage.fastcdn_cache_seconds = 0;
+h.SOURCES[0].fetch = (_ids, _ok, err) => err('empty');
+h.SOURCES[1].fetch = (_ids, _ok, err) => err({ reason: 'filmix_blocked' });
+const diagComp = new h.Component({ movie: { title: 'Еретик', year: 2024 } });
+const emptyMessages = [];
+diagComp.activity = { loader() {} };
+diagComp.empty = (msg) => { emptyMessages.push(msg); };
+
+storage.filmix_token = 'tok';
+storage.filmix_status = JSON.stringify({ is_pro: false, is_pro_plus: true, pro_date: '2020-01-01' });
+diagComp.search();
+assert.equal(emptyMessages[0], 'FastCDN: заблокировано на Filmix (нет PRO+), в CDNVideoHub отсутствует');
+
+storage.filmix_status = JSON.stringify({ is_pro: false, is_pro_plus: true, pro_date: '2099-01-01' });
+diagComp.search();
+assert.equal(emptyMessages[1], 'FastCDN: заблокировано правообладателем на Filmix, в CDNVideoHub отсутствует');
+
+h.SOURCES[1].fetch = (_ids, _ok, err) => err('no cards');
+diagComp.search();
+assert.equal(emptyMessages[2], 'FastCDN: ничего не найдено');
+h.SOURCES.forEach((src, i) => { src.fetch = diagOrigFetches[i]; });
 
 // toMpvUrl notifies on bridge 403 without falling back to mpv://.
 notifications.length = 0;
